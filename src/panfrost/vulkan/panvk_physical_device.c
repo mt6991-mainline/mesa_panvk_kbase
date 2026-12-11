@@ -100,6 +100,16 @@ create_kmod_dev(struct panvk_physical_device *device,
       flags |= PAN_KMOD_DEV_FLAG_MMAP_SYNC_THROUGH_KERNEL;
 
    device->kmod.dev = pan_kmod_dev_create(fd, flags, &instance->kmod.allocator);
+   if (device->kmod.dev) {
+      /* Keep the compositor's share of CMA out of the clients' hands; the
+       * compositor (native Gallium Panfrost) never sets a headroom, so it can
+       * always allocate from the contiguous heap. */
+      const char *headroom_mb = getenv("PANVK_KBASE_CMA_HEADROOM_MB");
+      pan_kmod_dev_set_cma_headroom(
+         device->kmod.dev,
+         (uint64_t)(headroom_mb ? strtoul(headroom_mb, NULL, 10) : 64) << 20);
+      pan_kmod_dev_set_heap_fallback(device->kmod.dev, true);
+   }
    if (!device->kmod.dev) {
       close(fd);
 

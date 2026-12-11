@@ -72,6 +72,15 @@ struct kbase_kmod_dev {
     * application outright. */
    int dma_heap_fallback_fd;
    unsigned dma_heap_fallback_count;
+   /* (2026-12-12) CMA headroom reserved for the compositor.  Only panvk sets
+    * this (clients); the GL compositor never does, so it keeps whatever CMA is
+    * left instead of racing the clients for it.  See
+    * /a/kbase-work/CONFIG-CURRENT-20261211.md §7. */
+   uint64_t cma_headroom_bytes;
+   bool allow_heap_fallback;
+   bool dma_heap_is_cma;
+   uint64_t cma_free_bytes;
+   int64_t cma_free_checked_ns;
    struct kbase_kmod_bo_cache bo_cache;
 };
 
@@ -458,13 +467,16 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
 }
 
 static int
-kbase_kmod_open_dma_heap_internal(bool *is_uncached_out, bool log_error)
+kbase_kmod_open_dma_heap_internal(bool *is_uncached_out, bool *is_cma_out,
+                                  bool log_error)
 {
    const char *env = getenv("PANVK_KBASE_DMA_HEAP");
    if (env) {
       if (!env[0] || !strcmp(env, "0")) {
          if (is_uncached_out)
             *is_uncached_out = false;
+         if (is_cma_out)
+            *is_cma_out = false;
          return -1;
       }
       int fd = open(env, O_RDONLY | O_CLOEXEC);
@@ -476,6 +488,8 @@ kbase_kmod_open_dma_heap_internal(bool *is_uncached_out, bool log_error)
       }
       if (is_uncached_out)
          *is_uncached_out = strstr(env, "uncached") != NULL;
+      if (is_cma_out)
+         *is_cma_out = strstr(env, "cma") != NULL;
       return fd;
    }
 
@@ -501,6 +515,8 @@ kbase_kmod_open_dma_heap_internal(bool *is_uncached_out, bool log_error)
       if (fd >= 0) {
          if (is_uncached_out)
             *is_uncached_out = candidates[i].uncached;
+         if (is_cma_out)
+            *is_cma_out = strstr(candidates[i].path, "cma") != NULL;
          return fd;
       }
       last_errno = errno;
@@ -510,6 +526,8 @@ kbase_kmod_open_dma_heap_internal(bool *is_uncached_out, bool log_error)
               strerror(last_errno));
    if (is_uncached_out)
       *is_uncached_out = false;
+   if (is_cma_out)
+      *is_cma_out = false;
    return -1;
 }
 
@@ -517,9 +535,12 @@ static int
 kbase_kmod_open_dma_heap(struct kbase_kmod_dev *dev)
 {
    bool uncached = false;
-   int fd = kbase_kmod_open_dma_heap_internal(&uncached, true);
-   if (fd >= 0)
+   bool is_cma = false;
+   int fd = kbase_kmod_open_dma_heap_internal(&uncached, &is_cma, true);
+   if (fd >= 0) {
       dev->dma_heap_uncached = uncached;
+      dev->dma_heap_is_cma = is_cma;
+   }
    return fd;
 }
 
@@ -596,6 +617,65 @@ to_kbase_mem_flags(const struct pan_kmod_dev *dev, uint32_t flags)
 static struct pan_kmod_bo *kbase_kmod_bo_import(struct pan_kmod_dev *base,
                                                  int fd);
 
+/* Free bytes in the primary CMA pool, sampled from /proc/meminfo at most every
+ * 200 ms (a client can allocate a handful of WSI buffers per second at most, so
+ * this is far from a hot path, and sampling matters: CmaFree moves by tens of
+ * MiB as the kernel's movable allocations borrow CMA and give it back).
+ * Returns 0 when it cannot be determined -- callers then behave as before. */
+static uint64_t
+kbase_kmod_cma_free_bytes(struct kbase_kmod_dev *dev)
+{
+   int64_t now = os_time_get_nano();
+
+   if (dev->cma_free_checked_ns &&
+       now - dev->cma_free_checked_ns < 200ll * 1000 * 1000)
+      return dev->cma_free_bytes;
+
+   dev->cma_free_checked_ns = now ? now : 1;
+   dev->cma_free_bytes = 0;
+
+   int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return 0;
+
+   char buf[2048];
+   ssize_t n = read(fd, buf, sizeof(buf) - 1);
+   close(fd);
+   if (n <= 0)
+      return 0;
+   buf[n] = '\0';
+
+   /* Match the field, not the "CmaTotal" line. */
+   char *p = strstr(buf, "\nCmaFree:");
+   if (!p)
+      return 0;
+   p += strlen("\nCmaFree:");
+
+   dev->cma_free_bytes = strtoull(p, NULL, 10) * 1024ull;
+   return dev->cma_free_bytes;
+}
+
+/* Reserve CMA for the compositor: clients stop taking it while the pool is
+ * below (request + headroom), and allocate from the non-contiguous heap
+ * instead.  The compositor itself never calls this (it has no Vulkan device),
+ * so it keeps whatever is left and cannot be starved out of the contiguous
+ * heap -- which is the failure mode that made shell popups transparent. */
+static void
+kbase_kmod_dev_set_cma_headroom(struct pan_kmod_dev *base, uint64_t bytes)
+{
+   struct kbase_kmod_dev *dev = container_of(base, struct kbase_kmod_dev, base);
+
+   dev->cma_headroom_bytes = bytes;
+}
+
+static void
+kbase_kmod_dev_set_heap_fallback(struct pan_kmod_dev *base, bool allow)
+{
+   struct kbase_kmod_dev *dev = container_of(base, struct kbase_kmod_dev, base);
+
+   dev->allow_heap_fallback = allow;
+}
+
 /* Allocate a BO from the dma-heap and import it into kbase.  The import keeps
  * a dup of the dma-buf fd, so bo_export() can hand the same buffer to a
  * compositor/WSI without a kernel-side dma-buf exporter. */
@@ -611,10 +691,39 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *base, uint64_t size,
 
    bool uncached = dev->dma_heap_uncached;
 
-   if (ioctl(dev->dma_heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc)) {
-      /* Primary heap failed (typically: the CMA pool is exhausted).  Fall back
-       * to a non-contiguous heap so the client keeps running; the buffer just
-       * cannot be handed to KMS for direct scanout and gets composited. */
+   /* Keep a CMA reserve for the compositor (panvk sets the size; see
+    * kbase_kmod_dev_set_cma_headroom()).  Bail out *before* the allocation so
+    * the CMA pool is not driven into migration trouble: when CmaFree is low the
+    * kernel has to migrate borrowed movable pages first, which shows up as
+    * -EBUSY and long stalls, and a failed allocation of the compositor means a
+    * buffer it cannot AddFB. */
+   bool reserve = false;
+   if (dev->dma_heap_is_cma && dev->cma_headroom_bytes) {
+      uint64_t free_bytes = kbase_kmod_cma_free_bytes(dev);
+
+      if (free_bytes && free_bytes < size + dev->cma_headroom_bytes) {
+         reserve = true;
+         errno = ENOSPC;
+      }
+   }
+
+   if (reserve || ioctl(dev->dma_heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc)) {
+      if (!dev->allow_heap_fallback) {
+         /* The compositor must never end up on the non-contiguous heap: mtk-drm
+          * cannot import those buffers, so every frame would fail AddFB.  Fail
+          * the allocation instead (and say why), so the damage is visible and
+          * recoverable rather than a silently broken screen. */
+         fprintf(stderr,
+                 "kbase: primary dma-heap alloc of %llu bytes failed (%s); heap "
+                 "fallback is disabled for this device, refusing to move a "
+                 "compositor buffer off the contiguous heap\n",
+                 (unsigned long long)size, strerror(errno));
+         return NULL;
+      }
+      /* Primary heap unavailable (either the CMA reserve kicked in, or the
+       * allocation failed -- typically the pool is exhausted).  Fall back to a
+       * non-contiguous heap so the client keeps running; the buffer just cannot
+       * be handed to KMS for direct scanout and gets composited. */
       int primary_errno = errno;
 
       if (dev->dma_heap_fallback_fd < 0)
@@ -629,12 +738,20 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *base, uint64_t size,
       }
 
       if (dev->dma_heap_fallback_count++ < 8) {
-         fprintf(stderr,
-                 "kbase: primary dma-heap alloc of %llu bytes failed (%s), "
-                 "falling back to %s -- this buffer cannot be scanned out "
-                 "directly (will be composited)\n",
-                 (unsigned long long)size, strerror(primary_errno),
-                 KBASE_FALLBACK_DMA_HEAP);
+         if (reserve)
+            fprintf(stderr,
+                    "kbase: CMA free is under %llu MiB + the %llu byte buffer, "
+                    "keeping it for the compositor -- using %s, this buffer will "
+                    "be composited\n",
+                    (unsigned long long)(dev->cma_headroom_bytes >> 20),
+                    (unsigned long long)size, KBASE_FALLBACK_DMA_HEAP);
+         else
+            fprintf(stderr,
+                    "kbase: primary dma-heap alloc of %llu bytes failed (%s), "
+                    "falling back to %s -- this buffer cannot be scanned out "
+                    "directly (will be composited)\n",
+                    (unsigned long long)size, strerror(primary_errno),
+                    KBASE_FALLBACK_DMA_HEAP);
       }
       /* The fallback heap is CPU-cached; ignore the primary's cached flag. */
       uncached = false;
@@ -1258,7 +1375,7 @@ kbase_kmod_dev_dma_heap_is_uncached(const struct pan_kmod_dev *dev)
    if (kdev->dma_heap_fd >= 0)
       return kdev->dma_heap_uncached;
    bool uncached = false;
-   int fd = kbase_kmod_open_dma_heap_internal(&uncached, false);
+   int fd = kbase_kmod_open_dma_heap_internal(&uncached, NULL, false);
    if (fd >= 0)
       close(fd);
    return fd >= 0 && uncached;
@@ -1803,6 +1920,8 @@ const struct pan_kmod_ops kbase_kmod_ops = {
    .dev_create = kbase_kmod_dev_create,
    .dev_destroy = kbase_kmod_dev_destroy,
    .dev_query_user_va_range = kbase_kmod_dev_query_user_va_range,
+   .dev_set_cma_headroom = kbase_kmod_dev_set_cma_headroom,
+   .dev_set_heap_fallback = kbase_kmod_dev_set_heap_fallback,
    .bo_alloc = kbase_kmod_bo_alloc,
    .bo_free = kbase_kmod_bo_free,
    .bo_import = kbase_kmod_bo_import,

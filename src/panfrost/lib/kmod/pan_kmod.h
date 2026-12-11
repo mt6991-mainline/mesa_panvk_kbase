@@ -472,6 +472,21 @@ struct pan_kmod_ops {
    struct pan_kmod_va_range (*dev_query_user_va_range)(
       const struct pan_kmod_dev *dev);
 
+   /* Reserve CMA for the compositor: BO allocations from the CMA heap are
+    * refused (and redirected to the non-contiguous heap) while the free CMA
+    * pool is below (request + bytes).  0 disables the reserve.  Optional;
+    * only backends whose BOs come from a CMA dma-heap implement it.
+    */
+   void (*dev_set_cma_headroom)(struct pan_kmod_dev *dev, uint64_t bytes);
+
+   /* Allow BO allocations to fall back to a non-contiguous heap when the
+    * primary (contiguous) heap cannot satisfy them.  Optional; when not
+    * specified, fallbacks are never allowed.  Only clients enable this: a
+    * compositor buffer that lands on a non-contiguous heap cannot be scanned
+    * out at all, so failing the allocation is the better outcome there.
+    */
+   void (*dev_set_heap_fallback)(struct pan_kmod_dev *dev, bool allow);
+
    /* Allocate a buffer object.
     * Return NULL if the creation fails for any reason.
     */
@@ -636,6 +651,14 @@ pan_kmod_dev_create(int fd, uint32_t flags,
                     const struct pan_kmod_allocator *allocator);
 
 void pan_kmod_dev_destroy(struct pan_kmod_dev *dev);
+
+/* Reserve CMA for the compositor (see pan_kmod_ops::dev_set_cma_headroom).
+ * No-op on backends that do not allocate from a CMA dma-heap. */
+void pan_kmod_dev_set_cma_headroom(struct pan_kmod_dev *dev, uint64_t bytes);
+
+/* Allow/disallow falling back to the non-contiguous heap (see
+ * pan_kmod_ops::dev_set_heap_fallback). */
+void pan_kmod_dev_set_heap_fallback(struct pan_kmod_dev *dev, bool allow);
 
 static inline struct pan_kmod_va_range
 pan_kmod_dev_query_user_va_range(const struct pan_kmod_dev *dev)

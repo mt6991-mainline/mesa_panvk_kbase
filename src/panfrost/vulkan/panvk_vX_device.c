@@ -664,6 +664,17 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
          result = panvk_error(device, VK_ERROR_INITIALIZATION_FAILED);
          goto err_destroy_kdev;
       }
+      /* kbase_csf_context_dev() hands out its own pan_kmod_dev, so the
+       * headroom set on the device above does not carry over: the CMA reserve
+       * has to be applied to this one too (CSF is the only thing G925 uses,
+       * so without this the reserve is silently a no-op). */
+      {
+         const char *headroom_mb = getenv("PANVK_KBASE_CMA_HEADROOM_MB");
+         pan_kmod_dev_set_cma_headroom(
+            device->kmod.dev,
+            (uint64_t)(headroom_mb ? strtoul(headroom_mb, NULL, 10) : 64) << 20);
+         pan_kmod_dev_set_heap_fallback(device->kmod.dev, true);
+      }
       if (kbase_kmod_jit_init(device->kmod.dev, 1ull << 25, 1ull << 25, 255)) {
          result = panvk_error(device, VK_ERROR_INITIALIZATION_FAILED);
          goto err_destroy_kdev;
@@ -688,6 +699,13 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
       device->kmod.dev = pan_kmod_dev_create(
          fd, physical_device->kmod.dev->flags | PAN_KMOD_DEV_FLAG_OWNS_FD,
          &device->kmod.allocator);
+      if (device->kmod.dev) {
+         const char *headroom_mb = getenv("PANVK_KBASE_CMA_HEADROOM_MB");
+         pan_kmod_dev_set_cma_headroom(
+            device->kmod.dev,
+            (uint64_t)(headroom_mb ? strtoul(headroom_mb, NULL, 10) : 64) << 20);
+         pan_kmod_dev_set_heap_fallback(device->kmod.dev, true);
+      }
       if (!device->kmod.dev)
          close(fd);
    }

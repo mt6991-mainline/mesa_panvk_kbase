@@ -120,6 +120,20 @@ pan_kmod_dev_destroy(struct pan_kmod_dev *dev)
    dev->ops->dev_destroy(dev);
 }
 
+void
+pan_kmod_dev_set_cma_headroom(struct pan_kmod_dev *dev, uint64_t bytes)
+{
+   if (dev->ops->dev_set_cma_headroom)
+      dev->ops->dev_set_cma_headroom(dev, bytes);
+}
+
+void
+pan_kmod_dev_set_heap_fallback(struct pan_kmod_dev *dev, bool allow)
+{
+   if (dev->ops->dev_set_heap_fallback)
+      dev->ops->dev_set_heap_fallback(dev, allow);
+}
+
 struct pan_kmod_bo *
 pan_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
                   uint64_t size, uint32_t flags)
