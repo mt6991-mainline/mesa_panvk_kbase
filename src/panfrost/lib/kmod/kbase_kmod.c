@@ -673,6 +673,16 @@ kbase_kmod_dev_set_heap_fallback(struct pan_kmod_dev *base, bool allow)
 {
    struct kbase_kmod_dev *dev = container_of(base, struct kbase_kmod_dev, base);
 
+   /* A buffer that ends up in front of KMS has to stay on the contiguous heap:
+    * mtk-drm cannot import the non-contiguous heap (AddFB fails with EINVAL or
+    * ENOENT), so a compositor that gets one there cannot present *any* frame
+    * using it and stays stuck on that buffer until the session restarts.
+    * Instances that own such buffers (the compositor) opt out of the fallback
+    * entirely; failing the allocation instead lets it drop the frame and carry
+    * on with a buffer it already has. */
+   if (getenv("PANVK_KBASE_NO_HEAP_FALLBACK"))
+      allow = false;
+
    dev->allow_heap_fallback = allow;
 }
 
@@ -696,9 +706,17 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *base, uint64_t size,
     * the CMA pool is not driven into migration trouble: when CmaFree is low the
     * kernel has to migrate borrowed movable pages first, which shows up as
     * -EBUSY and long stalls, and a failed allocation of the compositor means a
-    * buffer it cannot AddFB. */
+    * buffer it cannot AddFB.
+    *
+    * The reserve only makes sense for an instance that can fall back: it exists
+    * to decide whether a *client* should take the non-contiguous heap.  For an
+    * instance with no fallback (the compositor, see
+    * kbase_kmod_dev_set_heap_fallback()) keeping it away from the last CMA
+    * pages would turn a perfectly serviceable allocation into a dropped frame,
+    * or -- worse -- into a scanout buffer KMS can never import. */
    bool reserve = false;
-   if (dev->dma_heap_is_cma && dev->cma_headroom_bytes) {
+   if (dev->dma_heap_is_cma && dev->cma_headroom_bytes &&
+       dev->allow_heap_fallback) {
       uint64_t free_bytes = kbase_kmod_cma_free_bytes(dev);
 
       if (free_bytes && free_bytes < size + dev->cma_headroom_bytes) {
